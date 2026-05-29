@@ -225,8 +225,26 @@
       { name: "CERT-FR (ANSSI)",      color: "#ef476f", url: "https://www.cert.ssi.gouv.fr/feed/" }
     ];
 
-    // Proxy CORS pour contourner les restrictions cross-origin dans le navigateur
-    const PROXY = (url) => "https://api.allorigins.win/raw?url=" + encodeURIComponent(url);
+    // Proxys CORS pour contourner les restrictions cross-origin dans le navigateur.
+    // On en essaie plusieurs à la suite : si l'un est indisponible/limité, on bascule
+    // sur le suivant. C'est ce qui empêchait jusqu'ici toute consolidation des flux.
+    const PROXIES = [
+      (url) => "https://corsproxy.io/?url=" + encodeURIComponent(url),
+      (url) => "https://api.allorigins.win/raw?url=" + encodeURIComponent(url),
+      (url) => "https://api.codetabs.com/v1/proxy/?quest=" + encodeURIComponent(url),
+      (url) => "https://thingproxy.freeboard.io/fetch/" + url,
+    ];
+
+    // fetch avec timeout pour ne pas rester bloqué sur un proxy qui ne répond pas
+    async function fetchWithTimeout(url, ms = 12000) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), ms);
+      try {
+        return await fetch(url, { signal: ctrl.signal });
+      } finally {
+        clearTimeout(t);
+      }
+    }
 
     let allArticles = [];
     let activeSources = new Set(FEEDS.map(f => f.name));
@@ -262,33 +280,48 @@
       return (tmp.textContent || tmp.innerText || "").trim();
     }
 
+    // Récupère le texte du premier enfant dont le nom local correspond (en ignorant
+    // le préfixe de namespace : dc:date, content:encoded, etc., que querySelector ne sait
+    // pas cibler de façon fiable en mode XML).
+    function firstText(parent, ...localNames) {
+      for (const name of localNames) {
+        for (const el of parent.children) {
+          if (el.localName === name && el.textContent != null) {
+            const txt = el.textContent.trim();
+            if (txt) return txt;
+          }
+        }
+      }
+      return "";
+    }
+
     function parseFeed(xmlText, source) {
       const doc = new DOMParser().parseFromString(xmlText, "text/xml");
       if (doc.querySelector("parsererror")) throw new Error("XML invalide");
       const items = [];
 
-      // RSS 2.0 : <item>
+      // RSS 2.0 / RSS 1.0 : <item>
       doc.querySelectorAll("item").forEach(item => {
-        const title = item.querySelector("title")?.textContent?.trim() || "(sans titre)";
-        const link = item.querySelector("link")?.textContent?.trim() || "#";
-        const dateStr = item.querySelector("pubDate")?.textContent
-                     || item.querySelector("date")?.textContent || "";
-        const desc = item.querySelector("description")?.textContent
-                  || item.querySelector("encoded")?.textContent || "";
+        const title = firstText(item, "title") || "(sans titre)";
+        const link = firstText(item, "link", "guid") || "#";
+        const dateStr = firstText(item, "pubDate", "date", "published", "updated");
+        const desc = firstText(item, "description", "encoded", "summary");
         items.push({ source, title, link, date: dateStr ? new Date(dateStr) : null, summary: stripHtml(desc) });
       });
 
       // Atom : <entry>
       if (items.length === 0) {
         doc.querySelectorAll("entry").forEach(entry => {
-          const title = entry.querySelector("title")?.textContent?.trim() || "(sans titre)";
+          const title = firstText(entry, "title") || "(sans titre)";
           let link = "#";
-          const linkEl = entry.querySelector("link[rel='alternate'], link");
-          if (linkEl) link = linkEl.getAttribute("href") || linkEl.textContent || "#";
-          const dateStr = entry.querySelector("updated")?.textContent
-                       || entry.querySelector("published")?.textContent || "";
-          const desc = entry.querySelector("summary")?.textContent
-                    || entry.querySelector("content")?.textContent || "";
+          // Atom : privilégier <link rel="alternate"> sinon le premier <link href>
+          const links = Array.from(entry.children).filter(c => c.localName === "link");
+          const alt = links.find(l => l.getAttribute("rel") === "alternate")
+                   || links.find(l => !l.getAttribute("rel"))
+                   || links[0];
+          if (alt) link = alt.getAttribute("href") || alt.textContent.trim() || "#";
+          const dateStr = firstText(entry, "updated", "published", "date");
+          const desc = firstText(entry, "summary", "content");
           items.push({ source, title, link, date: dateStr ? new Date(dateStr) : null, summary: stripHtml(desc) });
         });
       }
@@ -296,10 +329,21 @@
     }
 
     async function fetchFeed(feed) {
-      const res = await fetch(PROXY(feed.url));
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const text = await res.text();
-      return parseFeed(text, feed.name);
+      let lastErr;
+      // On essaie chaque proxy à tour de rôle jusqu'à en trouver un qui répond.
+      for (const proxy of PROXIES) {
+        try {
+          const res = await fetchWithTimeout(proxy(feed.url));
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          const text = await res.text();
+          if (!text || !text.trim()) throw new Error("réponse vide");
+          return parseFeed(text, feed.name);
+        } catch (e) {
+          lastErr = e;
+          // proxy suivant
+        }
+      }
+      throw lastErr || new Error("tous les proxys ont échoué");
     }
 
     async function loadAll() {
